@@ -479,9 +479,10 @@ function sortSessions(entries: SessionEntry[]): SessionEntry[] {
 }
 
 export default function App() {
-  const bufferRef = useRef(new DrawBuffer({ imageLoadingEnabled: runtimeFlags.imageLoadingEnabled }));
+  const [buffer] = useState(() => new DrawBuffer({ imageLoadingEnabled: runtimeFlags.imageLoadingEnabled }));
+  const bufferRef = useRef(buffer);
   const canvasRef = useRef<CanvasHandle>(null);
-  const committedBufferRef = useRef(bufferRef.current.createRenderSnapshot());
+  const committedBufferRef = useRef(buffer.createRenderSnapshot());
   const codeEditorRef = useRef<CodeEditorHandle>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -579,7 +580,7 @@ export default function App() {
     return null;
   }, []);
 
-  const envRef = useRef(createLuaEnvironment(bufferRef.current, resolveLuaModule, runtimeFlags));
+  const envRef = useRef<ReturnType<typeof createLuaEnvironment> | null>(null);
 
   const [sessions, setSessions] = useState<SessionEntry[]>([]);
   const [activeSessionId, setActiveSessionId] = useState("");
@@ -639,13 +640,23 @@ export default function App() {
     statusIsError ? "alert alert-error" : "alert alert-success",
   );
 
-  sessionsRef.current = sessions;
-  activeSessionIdRef.current = activeSessionId;
-  settingsRef.current = settings;
-  activeLuaModuleSearchPathsRef.current = activeLuaModuleSearchPaths;
-  runningRef.current = running;
-  animatingRef.current = animating;
-  codeRef.current = code;
+  useEffect(() => {
+    sessionsRef.current = sessions;
+    activeSessionIdRef.current = activeSessionId;
+    settingsRef.current = settings;
+    activeLuaModuleSearchPathsRef.current = activeLuaModuleSearchPaths;
+    runningRef.current = running;
+    animatingRef.current = animating;
+    codeRef.current = code;
+  }, [activeLuaModuleSearchPaths, activeSessionId, animating, code, running, sessions, settings]);
+
+  useEffect(() => {
+    envRef.current = createLuaEnvironment(bufferRef.current, resolveLuaModule, runtimeFlags);
+    return () => {
+      void envRef.current?.dispose();
+      envRef.current = null;
+    };
+  }, [resolveLuaModule]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", activeTheme.id);
@@ -765,7 +776,7 @@ export default function App() {
     clearInteractiveRunTimer();
     executionTokenRef.current += 1;
     resolvedModulePathsRef.current = {};
-    void envRef.current.dispose();
+    void envRef.current?.dispose();
     bufferRef.current.resetRuntimeState();
     bufferRef.current.ClearCursorTransitions();
     syncBufferResolution(bufferRef.current);
@@ -792,7 +803,7 @@ export default function App() {
 
   const stopExecution = useCallback(() => {
     stopAnimation();
-    void envRef.current.dispose();
+    void envRef.current?.dispose();
     envRef.current = createLuaEnvironment(bufferRef.current, resolveLuaModule, runtimeFlags);
     showStatus("Execution stopped");
   }, [resolveLuaModule, showStatus, stopAnimation]);
@@ -880,12 +891,13 @@ export default function App() {
     const showSuccessStatus = options?.showSuccessStatus ?? true;
 
     try {
-      void envRef.current.dispose();
+      void envRef.current?.dispose();
       buffer.resetRuntimeState();
       syncBufferResolution(buffer);
-      envRef.current = createLuaEnvironment(buffer, resolveLuaModule, runtimeFlags);
+      const environment = createLuaEnvironment(buffer, resolveLuaModule, runtimeFlags);
+      envRef.current = environment;
 
-      const firstResult = await envRef.current.execute(codeToRun, { chunkLabel: executionLabel });
+      const firstResult = await environment.execute(codeToRun, { chunkLabel: executionLabel });
       if (executionTokenRef.current !== executionToken) {
         return;
       }
@@ -928,7 +940,7 @@ export default function App() {
           previousFrameStartedAt = frameStartedAt;
           syncBufferResolution(buffer);
 
-          const frameResult = await envRef.current.execute(codeToRun, { chunkLabel: executionLabel });
+          const frameResult = await environment.execute(codeToRun, { chunkLabel: executionLabel });
           if (executionTokenRef.current !== executionToken) {
             return;
           }
@@ -1622,7 +1634,12 @@ export default function App() {
     prevResolutionRef.current = { width: settings.canvasWidth, height: settings.canvasHeight };
     syncBufferResolution();
     if (result) {
-      runCurrentCode();
+      const rerunTimer = window.setTimeout(() => {
+        runCurrentCode();
+      }, 0);
+      return () => {
+        clearTimeout(rerunTimer);
+      };
     } else {
       commitAndRenderBuffer();
     }
