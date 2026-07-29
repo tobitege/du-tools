@@ -11,15 +11,17 @@
     "dev": "node --enable-source-maps --loader ts-node/esm src/server.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.17.5",
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "zod": "^3.24.2"
   },
   "overrides": {
-    "@hono/node-server": "1.19.14",
-    "fast-uri": "3.1.2",
-    "hono": "4.12.18",
+    "@hono/node-server": "2.0.12",
+    "body-parser": "2.3.0",
+    "fast-uri": "3.1.4",
+    "hono": "4.12.27",
     "ip-address": "10.1.1",
-    "path-to-regexp": "8.4.0"
+    "path-to-regexp": "8.4.0",
+    "qs": "6.15.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.14",
