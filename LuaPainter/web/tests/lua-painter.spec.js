@@ -28,6 +28,38 @@ async function collapseHarness(page) {
     await page.locator('#harness-rollup-btn').click()
     await expect(body).toBeHidden()
   }
+
+  await page.locator('#harness-header').evaluate(header => {
+    header.style.pointerEvents = 'none'
+  })
+}
+
+async function movePropertiesPanelAwayFromFixture(page) {
+  const panel = page.locator('#properties-panel')
+  const header = panel.locator('.panel-header')
+  const editor = page.locator('[data-screen="editor"]')
+
+  await expect(panel).toBeVisible()
+
+  const panelBox = await panel.boundingBox()
+  const headerBox = await header.boundingBox()
+  const editorBox = await editor.boundingBox()
+  expect(panelBox).not.toBeNull()
+  expect(headerBox).not.toBeNull()
+  expect(editorBox).not.toBeNull()
+
+  const dragOffsetX = Math.min(24, headerBox.width / 2)
+  const dragOffsetY = headerBox.height / 2
+  const targetLeft = 12
+  const targetTop = Math.max(0, editorBox.height - panelBox.height - 12)
+
+  await page.mouse.move(headerBox.x + dragOffsetX, headerBox.y + dragOffsetY)
+  await page.mouse.down()
+  await page.mouse.move(
+    editorBox.x + targetLeft + dragOffsetX,
+    editorBox.y + targetTop + dragOffsetY,
+  )
+  await page.mouse.up()
 }
 
 async function openShapeMenu(page) {
@@ -201,6 +233,8 @@ test('selects each shape from the all-shapes fixture by clicking', async ({ page
   await ensureHarnessExpanded(page)
   await page.getByRole('button', { name: 'Load Fixture' }).click()
   await expect(page.locator('#canvas-preview .canvas-element')).toHaveCount(5)
+  await collapseHarness(page)
+  await movePropertiesPanelAwayFromFixture(page)
 
   // Ensure the select tool is active
   await page.locator('button[data-tool="select"]').click()
@@ -235,8 +269,8 @@ test('properties panel shows selected shape fill/stroke and steppers', async ({ 
   await expect(page.locator('#canvas-preview .canvas-element')).toHaveCount(5)
 
   // Collapse harness panel so it doesn't overlap the properties panel
-  await page.locator('#harness-rollup-btn').click()
-  await expect(page.locator('#harness-body')).toBeHidden()
+  await collapseHarness(page)
+  await movePropertiesPanelAwayFromFixture(page)
 
   await page.locator('button[data-tool="select"]').click()
 
@@ -270,6 +304,8 @@ test('toolbar fill/stroke pickers sync when shape selected', async ({ page }) =>
   await ensureHarnessExpanded(page)
   await page.getByRole('button', { name: 'Load Fixture' }).click()
   await expect(page.locator('#canvas-preview .canvas-element')).toHaveCount(5)
+  await collapseHarness(page)
+  await movePropertiesPanelAwayFromFixture(page)
 
   await page.locator('button[data-tool="select"]').click()
   await page.locator('.canvas-element[data-element-id="box_1"]').click()
@@ -350,6 +386,7 @@ test('switching away from select tool clears selection', async ({ page }) => {
   await page.getByRole('button', { name: 'Load Fixture' }).click()
   await expect(page.locator('#canvas-preview .canvas-element')).toHaveCount(5)
   await collapseHarness(page)
+  await movePropertiesPanelAwayFromFixture(page)
 
   // Select a shape
   await page.locator('button[data-tool="select"]').click()
