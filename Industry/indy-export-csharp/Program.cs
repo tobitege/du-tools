@@ -746,39 +746,44 @@ sealed class McpProcessClient : IAsyncDisposable
         var serverDirectory = Path.GetDirectoryName(serverPath)
             ?? throw new InvalidOperationException($"Could not determine server directory for {serverPath}");
 
-        var directServerScript = Path.Combine(serverDirectory, "dist", "server.js");
-        if (serverPath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) && File.Exists(directServerScript))
+        string serverRoot;
+        string directServerScript;
+        var serverFileName = Path.GetFileName(serverPath);
+        if (serverFileName.Equals("run-mcp.cmd", StringComparison.OrdinalIgnoreCase))
         {
-            return new ProcessStartInfo
-            {
-                FileName = "node",
-                Arguments = $"\"{directServerScript}\"",
-                WorkingDirectory = serverDirectory,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+            serverRoot = serverDirectory;
+            directServerScript = Path.Combine(serverRoot, "dist", "server.js");
+        }
+        else if (
+            serverFileName.Equals("server.js", StringComparison.OrdinalIgnoreCase)
+            && Path.GetFileName(serverDirectory).Equals("dist", StringComparison.OrdinalIgnoreCase))
+        {
+            serverRoot = Path.GetDirectoryName(serverDirectory)
+                ?? throw new InvalidOperationException($"Could not determine MCP server root for {serverPath}");
+            directServerScript = serverPath;
+        }
+        else
+        {
+            throw new ArgumentException("MCP server path must be run-mcp.cmd or dist\\server.js.", nameof(serverPath));
         }
 
-        var commandProcessor = Environment.GetEnvironmentVariable("ComSpec");
-        if (string.IsNullOrWhiteSpace(commandProcessor))
+        if (!File.Exists(directServerScript))
         {
-            commandProcessor = "cmd.exe";
+            throw new FileNotFoundException("Built MCP server script not found.", directServerScript);
         }
 
-        return new ProcessStartInfo
+        var startInfo = new ProcessStartInfo
         {
-            FileName = commandProcessor,
-            Arguments = $"/d /s /c \"\"{serverPath}\"\"",
-            WorkingDirectory = serverDirectory,
+            FileName = "node",
+            WorkingDirectory = serverRoot,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        startInfo.ArgumentList.Add(directServerScript);
+        return startInfo;
     }
 
     public async Task InitializeAsync(string protocolVersion, CancellationToken cancellationToken)

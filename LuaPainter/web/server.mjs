@@ -1,10 +1,10 @@
 import http from 'node:http'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import url from 'node:url'
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url))
-const rootDir = path.resolve(__dirname, '..')
+const rootDir = await realpath(path.resolve(__dirname, '..'))
 const host = process.env.HOST || '127.0.0.1'
 const port = Number(process.env.PORT || 4173)
 
@@ -31,6 +31,13 @@ function send(res, statusCode, body, contentType) {
   res.end(body)
 }
 
+function isWithinRoot(candidatePath) {
+  const relativePath = path.relative(rootDir, candidatePath)
+  return relativePath !== '..'
+    && !relativePath.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relativePath)
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const requestUrl = new URL(req.url || '/', `http://${host}:${port}`)
@@ -39,8 +46,14 @@ const server = http.createServer(async (req, res) => {
       pathname = '/web/index.html'
     }
 
-    const filePath = path.resolve(rootDir, '.' + pathname)
-    if (!filePath.startsWith(rootDir)) {
+    const requestedPath = path.resolve(rootDir, '.' + pathname)
+    if (!isWithinRoot(requestedPath)) {
+      send(res, 403, 'Forbidden')
+      return
+    }
+
+    const filePath = await realpath(requestedPath)
+    if (!isWithinRoot(filePath)) {
       send(res, 403, 'Forbidden')
       return
     }
@@ -59,7 +72,8 @@ const server = http.createServer(async (req, res) => {
       send(res, 404, 'Not found')
       return
     }
-    send(res, 500, String(error && error.message ? error.message : error))
+    console.error('Lua Painter request failed:', error)
+    send(res, 500, 'Internal server error')
   }
 })
 

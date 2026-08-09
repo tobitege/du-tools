@@ -1,5 +1,19 @@
 import { test, expect } from '@playwright/test'
 
+test('does not expose internal server errors', async ({ request }) => {
+  const response = await request.get('/%E0%A4%A')
+
+  expect(response.status()).toBe(500)
+  expect(await response.text()).toBe('Internal server error')
+})
+
+test('blocks sibling-prefix path traversal', async ({ request }) => {
+  const response = await request.get('/..%2fLuaPainter-secret%2fmissing.txt')
+
+  expect(response.status()).toBe(403)
+  expect(await response.text()).toBe('Forbidden')
+})
+
 async function ensureHarnessExpanded(page) {
   const body = page.locator('#harness-body')
   if (!(await body.isVisible())) {

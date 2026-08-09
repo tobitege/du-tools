@@ -28,6 +28,11 @@ The bridge resolves the AutoHotkey executable in this order:
 6. `DU_MCP_BRIDGE_AHK_DIR`
 7. common AutoHotkey v2 install paths
 
+All path inputs only select from the fixed AutoHotkey executable locations in
+`nativeInputTools.ts` or the constant `AutoHotkey64.exe` command. The bridge
+does not execute an arbitrary path supplied by an MCP call, launch argument, or
+environment variable.
+
 Recommended for Cursor MCP config on machines where environment variables are unreliable:
 
 ```json

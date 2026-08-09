@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
-import { dirname, extname, join } from "node:path";
+import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -60,6 +60,22 @@ const supportedNativeKeys = [
   "Ctrl+L"
 ] as const;
 type SupportedNativeKey = (typeof supportedNativeKeys)[number];
+
+const allowedAutoHotkeyExecutablePaths = [
+  "C:/Program Files/AutoHotkey/v2/AutoHotkey64.exe",
+  "C:/Program Files/AutoHotkey/v2/AutoHotkeyU64.exe",
+  "C:/Program Files/AutoHotkey/v2/AutoHotkey.exe",
+  "C:/Program Files/AutoHotkey/AutoHotkey64.exe",
+  "C:/Program Files/AutoHotkey/AutoHotkeyU64.exe",
+  "C:/Program Files/AutoHotkey/AutoHotkey.exe",
+  "C:/Program Files/tools/AutoHotkey/AutoHotkey64.exe",
+  "C:/Program Files/tools/AutoHotkey/AutoHotkeyU64.exe",
+  "C:/Program Files/tools/AutoHotkey/AutoHotkey.exe",
+  "C:/Program Files/tools/AutoHotkey/v2/AutoHotkey64.exe",
+  "C:/Program Files/tools/AutoHotkey/v2/AutoHotkeyU64.exe",
+  "C:/Program Files/tools/AutoHotkey/v2/AutoHotkey.exe"
+] as const;
+const autoHotkeyPathCommand = "AutoHotkey64.exe";
 
 const nativeEditorOpenOutputSchema = {
   invoked: z.boolean(),
@@ -238,7 +254,7 @@ function expandAhkPathCandidates(rawPath: string): string[] {
 }
 
 async function resolveAutoHotkeyExecutable(preferredPath?: string | null): Promise<string | null> {
-  const envCandidates = [
+  const requestedCandidates = [
     preferredPath ?? "",
     process.env.DU_AHK_EXE ?? "",
     process.env.DU_MCP_BRIDGE_AHK_EXE ?? "",
@@ -247,28 +263,27 @@ async function resolveAutoHotkeyExecutable(preferredPath?: string | null): Promi
   ]
     .flatMap((value) => expandAhkPathCandidates(value))
     .filter((value, index, values) => value.length > 0 && values.indexOf(value) === index);
-  const fileCandidates = [
-    "C:/Program Files/AutoHotkey/v2/AutoHotkey64.exe",
-    "C:/Program Files/AutoHotkey/v2/AutoHotkeyU64.exe",
-    "C:/Program Files/AutoHotkey/v2/AutoHotkey.exe",
-    "C:/Program Files/AutoHotkey/AutoHotkey64.exe",
-    "C:/Program Files/AutoHotkey/AutoHotkeyU64.exe",
-    "C:/Program Files/AutoHotkey/AutoHotkey.exe",
-    "C:/Program Files/tools/AutoHotkey/AutoHotkey64.exe",
-    "C:/Program Files/tools/AutoHotkey/AutoHotkeyU64.exe",
-    "C:/Program Files/tools/AutoHotkey/AutoHotkey.exe",
-    "C:/Program Files/tools/AutoHotkey/v2/AutoHotkey64.exe",
-    "C:/Program Files/tools/AutoHotkey/v2/AutoHotkeyU64.exe",
-    "C:/Program Files/tools/AutoHotkey/v2/AutoHotkey.exe"
-  ];
 
-  for (const candidate of [...envCandidates, ...fileCandidates]) {
-    if (await fileExists(candidate)) {
-      return candidate;
+  for (const requestedCandidate of requestedCandidates) {
+    const normalizedRequestedCandidate = normalize(requestedCandidate).toLowerCase();
+    const allowedCandidate = allowedAutoHotkeyExecutablePaths.find(
+      (candidate) => normalize(candidate).toLowerCase() === normalizedRequestedCandidate
+    );
+    if (allowedCandidate && await fileExists(allowedCandidate)) {
+      return allowedCandidate;
+    }
+    if (normalizedRequestedCandidate === normalize(autoHotkeyPathCommand).toLowerCase()) {
+      return autoHotkeyPathCommand;
     }
   }
 
-  return "AutoHotkey64.exe";
+  for (const allowedCandidate of allowedAutoHotkeyExecutablePaths) {
+    if (await fileExists(allowedCandidate)) {
+      return allowedCandidate;
+    }
+  }
+
+  return autoHotkeyPathCommand;
 }
 
 export async function runNativeAhkInput(

@@ -1031,7 +1031,7 @@ Why this exists:
 - duplicate Lua handler names are normal in real boards. If multiple rows share the same visible name, treat `select_context` as ambiguous and switch by filter index or verified manager identity instead.
 - viewport/caret restore for the Lua editor is now keyed from the live slot/filter manager identity for the active probe session, not from the old generic label-only path.
 - `outer_html` and `raw_eval` are debug-oriented escape hatches and should be used sparingly.
-- `du_open_editor_native` uses `DuMcpBridge/ahk/du_bridge_input.ahk` and AutoHotkey v2. You can pass `--ahk-path` on `run-mcp.cmd` or use `DU_AHK_EXE`, `DU_MCP_BRIDGE_AHK_EXE`, `DU_AHK_DIR`, or `DU_MCP_BRIDGE_AHK_DIR`.
+- `du_open_editor_native` uses `DuMcpBridge/ahk/du_bridge_input.ahk` and AutoHotkey v2. You can pass `--ahk-path` on `run-mcp.cmd` or use `DU_AHK_EXE`, `DU_MCP_BRIDGE_AHK_EXE`, `DU_AHK_DIR`, or `DU_MCP_BRIDGE_AHK_DIR`; these inputs only select a fixed executable location allowed by `nativeInputTools.ts`.
 - `sendEscapeFirst` is a fallback only. From a normal in-world state it can open the Options UI.
 - `screen_editor cancel` and `screen_editor save` both include the delayed native `Escape` cleanup path.
 - `lua_editor save` now also waits out the probe-side apply/close hold and then best-effort calls `close_runtime_ui` to dismiss lingering runtime-module UI.
