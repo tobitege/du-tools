@@ -81,6 +81,7 @@ struct FileEntry {
 #[derive(Debug)]
 struct App {
     root: PathBuf,
+    crash_dump: CrashDump,
     focus: FocusPane,
     sources: Vec<SourceSummary>,
     files: Vec<FileEntry>,
@@ -100,10 +101,11 @@ struct App {
 }
 
 impl App {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, crash_dump: CrashDump) -> Self {
         let now = Instant::now();
         let mut app = Self {
             root,
+            crash_dump,
             focus: FocusPane::Sources,
             sources: Vec::new(),
             files: Vec::new(),
@@ -143,7 +145,7 @@ impl App {
     }
 
     fn rescan(&mut self) {
-        self.sources = discover_sources(&self.root);
+        self.sources = discover_sources(&self.root, &self.crash_dump);
         if self.sources.is_empty() {
             self.source_state.select(None);
             self.files.clear();
@@ -177,7 +179,7 @@ impl App {
             return;
         };
 
-        self.files = list_files_for_source(&source);
+        self.files = list_files_for_source(&source, &self.crash_dump);
         if self.files.is_empty() {
             self.file_state.select(None);
             self.preview_lines = vec!["This source has no files.".to_string()];
@@ -209,13 +211,14 @@ impl App {
             return;
         };
 
-        let crash_root = (file.source_name == CRASH_DUMP_SOURCE).then_some(self.root.as_path());
-        match read_tail_lines(
-            &file.full_path,
-            crash_root,
-            TAIL_LINE_LIMIT,
-            TAIL_BYTE_LIMIT,
-        ) {
+        let lines = if file.source_name == CRASH_DUMP_SOURCE {
+            self.crash_dump
+                .open()
+                .and_then(|file| read_tail_from_file(file, TAIL_LINE_LIMIT, TAIL_BYTE_LIMIT))
+        } else {
+            read_tail_lines(&file.full_path, TAIL_LINE_LIMIT, TAIL_BYTE_LIMIT)
+        };
+        match lines {
             Ok(lines) => {
                 self.preview_lines = if lines.is_empty() {
                     vec!["File is empty.".to_string()]
@@ -291,7 +294,7 @@ impl App {
             return;
         };
 
-        let candidates = collect_follow_candidates(&source_name, &source_path);
+        let candidates = collect_follow_candidates(&source_name, &source_path, &self.crash_dump);
         let active =
             pick_active_follow_files(candidates, LIVE_RECENT_WINDOW, LIVE_ACTIVE_FILE_LIMIT);
         let active_set: HashSet<PathBuf> = active.iter().cloned().collect();
@@ -304,7 +307,7 @@ impl App {
             }
             let offset = if seed_from_end {
                 if source_name == CRASH_DUMP_SOURCE {
-                    crash_dump_metadata(&source_path)
+                    self.crash_dump.metadata()
                 } else {
                     std::fs::metadata(path)
                 }
@@ -342,9 +345,15 @@ impl App {
         let files = self.live_follow_files.clone();
         let follow_crash_dump = self.live_follow_source_name.as_deref() == Some(CRASH_DUMP_SOURCE);
         for path in files {
-            let crash_root = follow_crash_dump.then_some(self.root.as_path());
             let mut offset = *self.live_follow_offsets.get(&path).unwrap_or(&0);
-            match read_new_lines_since(&path, crash_root, &mut offset, LIVE_READ_BYTE_LIMIT) {
+            let update = if follow_crash_dump {
+                self.crash_dump.open().and_then(|file| {
+                    read_new_lines_from_file(file, &mut offset, LIVE_READ_BYTE_LIMIT)
+                })
+            } else {
+                read_new_lines_since(&path, &mut offset, LIVE_READ_BYTE_LIMIT)
+            };
+            match update {
                 Ok(update) => {
                     self.live_follow_offsets.insert(path.clone(), offset);
                     if update.truncated {
@@ -542,7 +551,7 @@ impl App {
     }
 }
 
-fn discover_sources(root: &Path) -> Vec<SourceSummary> {
+fn discover_sources(root: &Path, crash_dump: &CrashDump) -> Vec<SourceSummary> {
     let candidates: Vec<(String, PathBuf)> = vec![
         ("logs".to_string(), root.join("logs")),
         ("stacklogs".to_string(), root.join("stacklogs")),
@@ -611,7 +620,7 @@ fn discover_sources(root: &Path) -> Vec<SourceSummary> {
         });
     }
 
-    if let Ok(meta) = crash_dump_metadata(root) {
+    if let Ok(meta) = crash_dump.metadata() {
         sources.push(SourceSummary {
             name: CRASH_DUMP_SOURCE.to_string(),
             path: root.to_path_buf(),
@@ -630,12 +639,12 @@ fn discover_sources(root: &Path) -> Vec<SourceSummary> {
     sources
 }
 
-fn list_files_for_source(source: &SourceSummary) -> Vec<FileEntry> {
+fn list_files_for_source(source: &SourceSummary, crash_dump: &CrashDump) -> Vec<FileEntry> {
     if source.name == CRASH_DUMP_SOURCE {
-        if let Ok(meta) = crash_dump_metadata(&source.path) {
+        if let Ok(meta) = crash_dump.metadata() {
             return vec![FileEntry {
                 source_name: source.name.clone(),
-                full_path: source.path.join(CRASH_DUMP_NAME),
+                full_path: crash_dump.path().to_path_buf(),
                 display_name: CRASH_DUMP_NAME.to_string(),
                 size: meta.len(),
                 modified: meta.modified().ok(),
@@ -704,11 +713,15 @@ struct FollowUpdate {
     skipped_head: bool,
 }
 
-fn collect_follow_candidates(source_name: &str, source_path: &Path) -> Vec<FollowCandidate> {
+fn collect_follow_candidates(
+    source_name: &str,
+    source_path: &Path,
+    crash_dump: &CrashDump,
+) -> Vec<FollowCandidate> {
     if source_name == CRASH_DUMP_SOURCE {
-        if let Ok(meta) = crash_dump_metadata(source_path) {
+        if let Ok(meta) = crash_dump.metadata() {
             return vec![FollowCandidate {
-                path: source_path.join(CRASH_DUMP_NAME),
+                path: crash_dump.path().to_path_buf(),
                 modified: meta.modified().ok(),
             }];
         }
@@ -797,53 +810,81 @@ fn regular_crash_dump(meta: Metadata) -> io::Result<Metadata> {
     }
 }
 
-fn crash_dump_metadata(root: &Path) -> io::Result<Metadata> {
-    regular_crash_dump(std::fs::symlink_metadata(root.join(CRASH_DUMP_NAME))?)
+#[derive(Debug)]
+struct CrashDump {
+    #[cfg(test)]
+    test_path: Option<PathBuf>,
 }
 
-fn open_crash_dump(root: &Path) -> io::Result<File> {
-    crash_dump_metadata(root)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-
-    // Refuse to follow a link at the final path component, even if it changes
-    // after the metadata check. The caller's installation directory and its
-    // ancestors are not pinned or protected from replacement.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A FIFO replacement must not block while we obtain handle metadata.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+impl CrashDump {
+    fn in_current_directory() -> Self {
+        Self {
+            #[cfg(test)]
+            test_path: None,
+        }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    #[cfg(test)]
+    fn in_test_directory(dir: &tempfile::TempDir) -> Self {
+        Self {
+            test_path: Some(dir.path().join(CRASH_DUMP_NAME)),
+        }
     }
-    #[cfg(not(any(unix, windows)))]
-    compile_error!("safe crash-dump opening requires Unix or Windows no-follow flags");
 
-    let file = options.open(root.join(CRASH_DUMP_NAME))?;
-    regular_crash_dump(file.metadata()?)?;
-    Ok(file)
+    fn path(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(path) = &self.test_path {
+            return path;
+        }
+
+        // main starts in the installation directory and never changes cwd.
+        // Do not turn the cwd's absolute pathname into an input to file opens.
+        Path::new(CRASH_DUMP_NAME)
+    }
+
+    fn metadata(&self) -> io::Result<Metadata> {
+        regular_crash_dump(std::fs::symlink_metadata(self.path())?)
+    }
+
+    fn open(&self) -> io::Result<File> {
+        self.metadata()?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+
+        // Enforce no-follow on the final component at open time, even if it
+        // changes after the metadata check; this is not a general path sandbox.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Do not block on a FIFO before we can check the opened handle.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(not(any(unix, windows)))]
+        compile_error!("safe crash-dump opening requires Unix or Windows no-follow flags");
+
+        let file = options.open(self.path())?;
+        regular_crash_dump(file.metadata()?)?;
+        Ok(file)
+    }
 }
 
-fn open_selected_file(path: &Path, crash_root: Option<&Path>) -> io::Result<File> {
-    match crash_root {
-        Some(root) => open_crash_dump(root),
-        None => File::open(path),
-    }
+fn read_new_lines_since(path: &Path, offset: &mut u64, max_bytes: u64) -> io::Result<FollowUpdate> {
+    let file = File::open(path)?;
+    read_new_lines_from_file(file, offset, max_bytes)
 }
 
-fn read_new_lines_since(
-    path: &Path,
-    crash_root: Option<&Path>,
+fn read_new_lines_from_file(
+    mut file: File,
     offset: &mut u64,
     max_bytes: u64,
 ) -> io::Result<FollowUpdate> {
-    let mut file = open_selected_file(path, crash_root)?;
     let len = file.metadata()?.len();
     let mut update = FollowUpdate::default();
     if len < *offset {
@@ -913,13 +954,16 @@ fn is_log_candidate(path: &Path) -> bool {
     false
 }
 
-fn read_tail_lines(
-    path: &Path,
-    crash_root: Option<&Path>,
+fn read_tail_lines(path: &Path, max_lines: usize, max_bytes: u64) -> io::Result<Vec<String>> {
+    let file = File::open(path)?;
+    read_tail_from_file(file, max_lines, max_bytes)
+}
+
+fn read_tail_from_file(
+    mut file: File,
     max_lines: usize,
     max_bytes: u64,
 ) -> io::Result<Vec<String>> {
-    let mut file = open_selected_file(path, crash_root)?;
     let size = file.metadata()?.len();
     let start = size.saturating_sub(max_bytes);
     file.seek(SeekFrom::Start(start))?;
@@ -1123,7 +1167,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn main() -> Result<()> {
     let root = std::env::current_dir()?;
-    let mut app = App::new(root);
+    let mut app = App::new(root, CrashDump::in_current_directory());
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -1145,37 +1189,21 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let root = std::env::temp_dir();
-            loop {
-                let path = root.join(format!(
-                    "logmgr-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Relaxed)
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self(path),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => panic!("failed to create test directory: {err}"),
-                }
-            }
+    fn fixture_dir() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("logmgr-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
         }
+        builder.tempdir().unwrap()
     }
 
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn assert_ignored_crash_dump(root: &Path) {
-        let path = root.join(CRASH_DUMP_NAME);
+    fn assert_ignored_crash_dump(dir: &tempfile::TempDir) {
+        let root = dir.path();
+        let crash_dump = CrashDump::in_test_directory(dir);
         let source = SourceSummary {
             name: CRASH_DUMP_SOURCE.to_owned(),
             path: root.to_owned(),
@@ -1185,25 +1213,35 @@ mod tests {
         };
 
         assert!(
-            !discover_sources(root)
+            !discover_sources(root, &crash_dump)
                 .iter()
                 .any(|s| s.name == CRASH_DUMP_SOURCE)
         );
-        assert!(list_files_for_source(&source).is_empty());
-        assert!(collect_follow_candidates(CRASH_DUMP_SOURCE, root).is_empty());
-        assert!(read_tail_lines(&path, Some(root), 10, 1024).is_err());
+        assert!(list_files_for_source(&source, &crash_dump).is_empty());
+        assert!(collect_follow_candidates(CRASH_DUMP_SOURCE, root, &crash_dump).is_empty());
+        assert!(
+            crash_dump
+                .open()
+                .and_then(|file| read_tail_from_file(file, 10, 1024))
+                .is_err()
+        );
         let mut offset = 0;
-        assert!(read_new_lines_since(&path, Some(root), &mut offset, 1024).is_err());
+        assert!(
+            crash_dump
+                .open()
+                .and_then(|file| read_new_lines_from_file(file, &mut offset, 1024))
+                .is_err()
+        );
         assert_eq!(offset, 0);
     }
 
     #[test]
     fn previews_and_follows_a_regular_crash_dump() {
-        let root = TestDirectory::new();
-        let path = root.0.join(CRASH_DUMP_NAME);
+        let dir = fixture_dir();
+        let path = dir.path().join(CRASH_DUMP_NAME);
         fs::write(&path, b"initial line\n").unwrap();
 
-        let mut app = App::new(root.0.clone());
+        let mut app = App::new(dir.path().to_path_buf(), CrashDump::in_test_directory(&dir));
         assert_eq!(app.selected_source().unwrap().name, CRASH_DUMP_SOURCE);
         assert_eq!(app.selected_file().unwrap().full_path, path);
         app.load_preview_for_selected_file();
@@ -1229,18 +1267,18 @@ mod tests {
 
     #[test]
     fn ignores_missing_crash_dump_and_directory_at_its_path() {
-        let root = TestDirectory::new();
-        assert_ignored_crash_dump(&root.0);
-        fs::create_dir(root.0.join(CRASH_DUMP_NAME)).unwrap();
-        assert_ignored_crash_dump(&root.0);
+        let dir = fixture_dir();
+        assert_ignored_crash_dump(&dir);
+        fs::create_dir(dir.path().join(CRASH_DUMP_NAME)).unwrap();
+        assert_ignored_crash_dump(&dir);
     }
 
     #[test]
     #[cfg(any(unix, windows))]
     fn ignores_link_at_crash_dump_path() {
-        let root = TestDirectory::new();
-        let fixture = root.0.join("ordinary.log");
-        let dump = root.0.join(CRASH_DUMP_NAME);
+        let dir = fixture_dir();
+        let fixture = dir.path().join("ordinary.log");
+        let dump = dir.path().join(CRASH_DUMP_NAME);
         fs::write(&fixture, b"sample line\n").unwrap();
 
         #[cfg(unix)]
@@ -1254,9 +1292,9 @@ mod tests {
             panic!("failed to create test symlink: {err}");
         }
 
-        assert_ignored_crash_dump(&root.0);
+        assert_ignored_crash_dump(&dir);
         assert_eq!(
-            read_tail_lines(&fixture, None, 10, 1024).unwrap(),
+            read_tail_lines(&fixture, 10, 1024).unwrap(),
             ["sample line"]
         );
     }
