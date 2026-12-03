@@ -419,10 +419,12 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossterm 0.28.1",
+ "libc",
  "ratatui-core",
  "ratatui-crossterm",
  "ratatui-widgets",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

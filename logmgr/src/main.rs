@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +22,9 @@ use ratatui_widgets::borders::Borders;
 use ratatui_widgets::list::{List, ListItem, ListState};
 use ratatui_widgets::paragraph::{Paragraph, Wrap};
 use walkdir::WalkDir;
+
+const CRASH_DUMP_SOURCE: &str = "crash-dump";
+const CRASH_DUMP_NAME: &str = "erl_crash.dump";
 
 const TAIL_LINE_LIMIT: usize = 300;
 const TAIL_BYTE_LIMIT: u64 = 768 * 1024;
@@ -206,7 +209,13 @@ impl App {
             return;
         };
 
-        match read_tail_lines(&file.full_path, TAIL_LINE_LIMIT, TAIL_BYTE_LIMIT) {
+        let crash_root = (file.source_name == CRASH_DUMP_SOURCE).then_some(self.root.as_path());
+        match read_tail_lines(
+            &file.full_path,
+            crash_root,
+            TAIL_LINE_LIMIT,
+            TAIL_BYTE_LIMIT,
+        ) {
             Ok(lines) => {
                 self.preview_lines = if lines.is_empty() {
                     vec!["File is empty.".to_string()]
@@ -294,7 +303,13 @@ impl App {
                 continue;
             }
             let offset = if seed_from_end {
-                std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+                if source_name == CRASH_DUMP_SOURCE {
+                    crash_dump_metadata(&source_path)
+                } else {
+                    std::fs::metadata(path)
+                }
+                .map(|meta| meta.len())
+                .unwrap_or(0)
             } else {
                 0
             };
@@ -325,9 +340,11 @@ impl App {
 
         let mut total_new_lines = 0usize;
         let files = self.live_follow_files.clone();
+        let follow_crash_dump = self.live_follow_source_name.as_deref() == Some(CRASH_DUMP_SOURCE);
         for path in files {
+            let crash_root = follow_crash_dump.then_some(self.root.as_path());
             let mut offset = *self.live_follow_offsets.get(&path).unwrap_or(&0);
-            match read_new_lines_since(&path, &mut offset, LIVE_READ_BYTE_LIMIT) {
+            match read_new_lines_since(&path, crash_root, &mut offset, LIVE_READ_BYTE_LIMIT) {
                 Ok(update) => {
                     self.live_follow_offsets.insert(path.clone(), offset);
                     if update.truncated {
@@ -594,9 +611,9 @@ fn discover_sources(root: &Path) -> Vec<SourceSummary> {
         });
     }
 
-    if let Ok(meta) = std::fs::metadata(root.join("erl_crash.dump")) {
+    if let Ok(meta) = crash_dump_metadata(root) {
         sources.push(SourceSummary {
-            name: "crash-dump".to_string(),
+            name: CRASH_DUMP_SOURCE.to_string(),
             path: root.to_path_buf(),
             file_count: 1,
             total_bytes: meta.len(),
@@ -614,15 +631,12 @@ fn discover_sources(root: &Path) -> Vec<SourceSummary> {
 }
 
 fn list_files_for_source(source: &SourceSummary) -> Vec<FileEntry> {
-    if source.name == "crash-dump" {
-        let path = source.path.join("erl_crash.dump");
-        if path.exists()
-            && let Ok(meta) = std::fs::metadata(&path)
-        {
+    if source.name == CRASH_DUMP_SOURCE {
+        if let Ok(meta) = crash_dump_metadata(&source.path) {
             return vec![FileEntry {
                 source_name: source.name.clone(),
-                full_path: path,
-                display_name: "erl_crash.dump".to_string(),
+                full_path: source.path.join(CRASH_DUMP_NAME),
+                display_name: CRASH_DUMP_NAME.to_string(),
                 size: meta.len(),
                 modified: meta.modified().ok(),
             }];
@@ -691,11 +705,10 @@ struct FollowUpdate {
 }
 
 fn collect_follow_candidates(source_name: &str, source_path: &Path) -> Vec<FollowCandidate> {
-    if source_name == "crash-dump" {
-        let dump_path = source_path.join("erl_crash.dump");
-        if let Ok(meta) = std::fs::metadata(&dump_path) {
+    if source_name == CRASH_DUMP_SOURCE {
+        if let Ok(meta) = crash_dump_metadata(source_path) {
             return vec![FollowCandidate {
-                path: dump_path,
+                path: source_path.join(CRASH_DUMP_NAME),
                 modified: meta.modified().ok(),
             }];
         }
@@ -760,8 +773,77 @@ fn pick_active_follow_files(
     recent
 }
 
-fn read_new_lines_since(path: &Path, offset: &mut u64, max_bytes: u64) -> io::Result<FollowUpdate> {
-    let mut file = File::open(path)?;
+fn regular_crash_dump(meta: Metadata) -> io::Result<Metadata> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "crash dump is a reparse point",
+            ));
+        }
+    }
+
+    if meta.is_file() {
+        Ok(meta)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "crash dump is not a regular file",
+        ))
+    }
+}
+
+fn crash_dump_metadata(root: &Path) -> io::Result<Metadata> {
+    regular_crash_dump(std::fs::symlink_metadata(root.join(CRASH_DUMP_NAME))?)
+}
+
+fn open_crash_dump(root: &Path) -> io::Result<File> {
+    crash_dump_metadata(root)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+
+    // Refuse to follow a link at the final path component, even if it changes
+    // after the metadata check. The caller's installation directory and its
+    // ancestors are not pinned or protected from replacement.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO replacement must not block while we obtain handle metadata.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    compile_error!("safe crash-dump opening requires Unix or Windows no-follow flags");
+
+    let file = options.open(root.join(CRASH_DUMP_NAME))?;
+    regular_crash_dump(file.metadata()?)?;
+    Ok(file)
+}
+
+fn open_selected_file(path: &Path, crash_root: Option<&Path>) -> io::Result<File> {
+    match crash_root {
+        Some(root) => open_crash_dump(root),
+        None => File::open(path),
+    }
+}
+
+fn read_new_lines_since(
+    path: &Path,
+    crash_root: Option<&Path>,
+    offset: &mut u64,
+    max_bytes: u64,
+) -> io::Result<FollowUpdate> {
+    let mut file = open_selected_file(path, crash_root)?;
     let len = file.metadata()?.len();
     let mut update = FollowUpdate::default();
     if len < *offset {
@@ -831,8 +913,13 @@ fn is_log_candidate(path: &Path) -> bool {
     false
 }
 
-fn read_tail_lines(path: &Path, max_lines: usize, max_bytes: u64) -> io::Result<Vec<String>> {
-    let mut file = File::open(path)?;
+fn read_tail_lines(
+    path: &Path,
+    crash_root: Option<&Path>,
+    max_lines: usize,
+    max_bytes: u64,
+) -> io::Result<Vec<String>> {
+    let mut file = open_selected_file(path, crash_root)?;
     let size = file.metadata()?.len();
     let start = size.saturating_sub(max_bytes);
     file.seek(SeekFrom::Start(start))?;
@@ -1051,4 +1138,126 @@ fn main() -> Result<()> {
     terminal.show_cursor()?;
 
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir();
+            loop {
+                let path = root.join(format!(
+                    "logmgr-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("failed to create test directory: {err}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_ignored_crash_dump(root: &Path) {
+        let path = root.join(CRASH_DUMP_NAME);
+        let source = SourceSummary {
+            name: CRASH_DUMP_SOURCE.to_owned(),
+            path: root.to_owned(),
+            file_count: 1,
+            total_bytes: 0,
+            newest: None,
+        };
+
+        assert!(
+            !discover_sources(root)
+                .iter()
+                .any(|s| s.name == CRASH_DUMP_SOURCE)
+        );
+        assert!(list_files_for_source(&source).is_empty());
+        assert!(collect_follow_candidates(CRASH_DUMP_SOURCE, root).is_empty());
+        assert!(read_tail_lines(&path, Some(root), 10, 1024).is_err());
+        let mut offset = 0;
+        assert!(read_new_lines_since(&path, Some(root), &mut offset, 1024).is_err());
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn previews_and_follows_a_regular_crash_dump() {
+        let root = TestDirectory::new();
+        let path = root.0.join(CRASH_DUMP_NAME);
+        fs::write(&path, b"initial line\n").unwrap();
+
+        let mut app = App::new(root.0.clone());
+        assert_eq!(app.selected_source().unwrap().name, CRASH_DUMP_SOURCE);
+        assert_eq!(app.selected_file().unwrap().full_path, path);
+        app.load_preview_for_selected_file();
+        assert_eq!(app.preview_lines, ["initial line"]);
+
+        app.start_live_follow_for_selected_source();
+        assert_eq!(app.live_follow_offsets.get(&path), Some(&13));
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            // The existing reader discards the first line at a nonzero offset.
+            .write_all(b"continuation\nappended line\n")
+            .unwrap();
+        app.last_live_poll = Instant::now() - LIVE_POLL_INTERVAL;
+        app.maybe_tick_live_follow();
+        assert!(
+            app.preview_lines
+                .iter()
+                .any(|line| line == "[erl_crash.dump] appended line")
+        );
+    }
+
+    #[test]
+    fn ignores_missing_crash_dump_and_directory_at_its_path() {
+        let root = TestDirectory::new();
+        assert_ignored_crash_dump(&root.0);
+        fs::create_dir(root.0.join(CRASH_DUMP_NAME)).unwrap();
+        assert_ignored_crash_dump(&root.0);
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn ignores_link_at_crash_dump_path() {
+        let root = TestDirectory::new();
+        let fixture = root.0.join("ordinary.log");
+        let dump = root.0.join(CRASH_DUMP_NAME);
+        fs::write(&fixture, b"sample line\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fixture, &dump).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&fixture, &dump) {
+            if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+                eprintln!("Windows symlink check could not run: {err}");
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        assert_ignored_crash_dump(&root.0);
+        assert_eq!(
+            read_tail_lines(&fixture, None, 10, 1024).unwrap(),
+            ["sample line"]
+        );
+    }
 }

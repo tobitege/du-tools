@@ -1,0 +1,29 @@
+name: logmgr tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "logmgr/**"
+      - ".github/workflows/logmgr-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: logmgr
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test crash dump reads on Windows
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -- --nocapture 2>&1 | Tee-Object -Variable testLog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($testLog -match 'Windows symlink check could not run') {
+            throw 'The Windows symlink regression did not execute.'
+          }
