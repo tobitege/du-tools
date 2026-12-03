@@ -11,3 +11,12 @@ ratatui-core = { version = "0.1", features = ["std", "underline-color", "layout-
 ratatui-crossterm = { version = "0.1", features = ["crossterm_0_28", "underline-color"] }
 ratatui-widgets = { version = "0.3", features = ["std", "all-widgets"] }
 walkdir = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"
